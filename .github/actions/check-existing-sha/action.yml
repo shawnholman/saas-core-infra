@@ -1,0 +1,233 @@
+name: "Check Existing Green CI Results for SHA / Identical Git Tree"
+description: "Fail-closed check verifying whether all required GitHub Actions check runs already succeeded on this exact commit SHA or a squash-merged PR head with a byte-for-byte identical Git tree."
+
+inputs:
+  required-checks:
+    description: "Newline-separated GitHub Actions check-run / job names that must all have completed with conclusion=success"
+    required: true
+  invalidating-checks:
+    description: "Optional newline-separated additional check-run names whose newer non-success invalidates reuse"
+    required: false
+    default: ""
+  commit-sha:
+    description: "Target 40-hex commit SHA to verify (defaults to github.sha)"
+    required: false
+    default: ${{ github.sha }}
+  github-token:
+    description: "GitHub token with checks:read and pull-requests:read permissions"
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  run-needed:
+    description: "'false' when all required checks already succeeded on this exact commit SHA or an identical squash-merged PR Git tree; 'true' otherwise (fail-closed)"
+    value: ${{ steps.inspect.outputs.run_needed }}
+  reused:
+    description: "'true' when existing green results can be safely reused; 'false' otherwise"
+    value: ${{ steps.inspect.outputs.reused }}
+  reason:
+    description: "Short human-readable explanation of the reuse decision"
+    value: ${{ steps.inspect.outputs.reason }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Inspect Check Runs for Commit SHA or Identical Squash-Merge Tree SHA
+      id: inspect
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        SHA: ${{ inputs.commit-sha }}
+        REQUIRED_CHECKS: ${{ inputs.required-checks }}
+        INVALIDATING_CHECKS: ${{ inputs.invalidating-checks }}
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+        import re
+        import subprocess
+
+        SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+        REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+        repo = os.environ.get("REPO", "").strip()
+        sha = os.environ.get("SHA", "").strip()
+        token = os.environ.get("GH_TOKEN", "").strip()
+        out_path = os.environ["GITHUB_OUTPUT"]
+
+        required_labels = [
+            line.strip()
+            for line in os.environ.get("REQUIRED_CHECKS", "").splitlines()
+            if line.strip()
+        ]
+        invalidating_extra = [
+            line.strip()
+            for line in os.environ.get("INVALIDATING_CHECKS", "").splitlines()
+            if line.strip()
+        ]
+
+        def _write(run_needed: bool, reason: str) -> None:
+            clean_reason = " ".join(reason.splitlines()).strip()[:240]
+            with open(out_path, "a", encoding="utf-8") as fh:
+                fh.write(f"run_needed={'true' if run_needed else 'false'}\n")
+                fh.write(f"reused={'false' if run_needed else 'true'}\n")
+                fh.write(f"reason={clean_reason}\n")
+
+        if not required_labels:
+            print("No required-checks configured; failing closed to running checks.")
+            _write(True, "no required-checks configured")
+            raise SystemExit(0)
+        if not token or not REPO_RE.fullmatch(repo) or not SHA_RE.fullmatch(sha):
+            print("::warning::Invalid token, repository, or commit SHA; failing closed to running checks.")
+            _write(True, "invalid repository, token, or commit SHA")
+            raise SystemExit(0)
+
+        all_tracked = tuple(dict.fromkeys([*required_labels, *invalidating_extra]))
+
+        def _gh_json(endpoint: str, *, paginate: bool = False) -> object:
+            cmd = ["gh", "api"]
+            if paginate:
+                cmd.extend(["--paginate", "--slurp"])
+            cmd.append(endpoint)
+            raw = subprocess.check_output(cmd, text=True)
+            return json.loads(raw)
+
+        def _fetch_check_runs(commit_sha: str) -> list[dict[str, object]]:
+            pages = _gh_json(
+                f"repos/{repo}/commits/{commit_sha}/check-runs?per_page=100",
+                paginate=True,
+            )
+            return [
+                cr
+                for page in (pages if isinstance(pages, list) else [])
+                if isinstance(page, dict)
+                for cr in (page.get("check_runs") or [])
+                if isinstance(cr, dict)
+            ]
+
+        def _evaluate(check_runs: list[dict[str, object]]) -> tuple[dict[str, str], bool, list[str]]:
+            latest_by_label: dict[str, dict[str, object]] = {}
+            for cr in check_runs:
+                if cr.get("conclusion") == "skipped":
+                    continue
+                app = cr.get("app")
+                if app is not None and (not isinstance(app, dict) or app.get("slug") != "github-actions"):
+                    continue
+                name = str(cr.get("name", ""))
+                for label in all_tracked:
+                    if name == label or name.endswith(f" / {label}"):
+                        sort_key = (str(cr.get("completed_at") or ""), int(cr.get("id") or 0))
+                        prev = latest_by_label.get(label)
+                        if prev is None or sort_key > prev["_sort_key"]:
+                            latest_by_label[label] = {
+                                "status": cr.get("status"),
+                                "conclusion": cr.get("conclusion"),
+                                "name": name,
+                                "_sort_key": sort_key,
+                            }
+
+            states: dict[str, str] = {}
+            issues: list[str] = []
+            max_green_key: tuple[str, int] | None = None
+
+            for label in required_labels:
+                entry = latest_by_label.get(label)
+                if entry is None:
+                    states[label] = "missing"
+                    issues.append(f"{label}: missing")
+                elif entry["status"] != "completed" or entry["conclusion"] != "success":
+                    states[label] = "failed"
+                    issues.append(
+                        f"{label}: status={entry['status']} conclusion={entry['conclusion']}"
+                    )
+                else:
+                    states[label] = "green"
+                    sk = entry["_sort_key"]
+                    if isinstance(sk, tuple) and (max_green_key is None or sk > max_green_key):
+                        max_green_key = sk
+
+            invalidated = False
+            for extra in invalidating_extra:
+                entry = latest_by_label.get(extra)
+                if entry is None:
+                    continue
+                if entry["status"] != "completed" or entry["conclusion"] != "success":
+                    sk = entry["_sort_key"]
+                    if max_green_key is None or (isinstance(sk, tuple) and sk > max_green_key):
+                        invalidated = True
+                        issues.append(
+                            f"{extra}: newer run status={entry['status']} conclusion={entry['conclusion']}"
+                        )
+
+            return (states, invalidated, issues)
+
+        def _get_tree_sha(commit_sha: str) -> str:
+            commit_obj = _gh_json(f"repos/{repo}/git/commits/{commit_sha}")
+            if not isinstance(commit_obj, dict):
+                return ""
+            tree = commit_obj.get("tree")
+            if not isinstance(tree, dict):
+                return ""
+            return str(tree.get("sha") or "").strip()
+
+        try:
+            direct_runs = _fetch_check_runs(sha)
+        except Exception as exc:
+            print(f"::warning::Unable to inspect check runs for {sha}: {exc}. Failing closed.")
+            _write(True, f"check-runs lookup failed: {exc}")
+            raise SystemExit(0)
+
+        states, invalidated, issues = _evaluate(direct_runs)
+        if not invalidated and all(states[lbl] == "green" for lbl in required_labels):
+            msg = f"all {len(required_labels)} required check(s) already green on exact commit {sha[:12]}"
+            print(f"PASS SHA reuse: {msg}; auto-skipping.")
+            _write(False, msg)
+            raise SystemExit(0)
+
+        # Never allow a PR head check to override a direct-commit failure or invalidation.
+        has_direct_failure = invalidated or any(states[lbl] == "failed" for lbl in required_labels)
+        if not has_direct_failure and any(states[lbl] == "missing" for lbl in required_labels):
+            try:
+                target_tree = _get_tree_sha(sha)
+                pulls = _gh_json(f"repos/{repo}/commits/{sha}/pulls?per_page=20")
+                if target_tree and isinstance(pulls, list):
+                    for pr in pulls:
+                        if not isinstance(pr, dict):
+                            continue
+                        if not pr.get("merged_at") or str(pr.get("merge_commit_sha") or "") != sha:
+                            continue
+                        head = pr.get("head")
+                        head_sha = str(head.get("sha") or "").strip() if isinstance(head, dict) else ""
+                        if not head_sha or head_sha == sha:
+                            continue
+                        head_tree = _get_tree_sha(head_sha)
+                        if head_tree != target_tree:
+                            print(
+                                f"PR #{pr.get('number')} head {head_sha[:12]} tree ({head_tree[:12]}) "
+                                f"!= merge commit {sha[:12]} tree ({target_tree[:12]}); failing closed."
+                            )
+                            continue
+                        pr_states, pr_invalidated, _ = _evaluate(_fetch_check_runs(head_sha))
+                        if pr_invalidated:
+                            print(f"PR #{pr.get('number')} head {head_sha[:12]} has invalidating failure; failing closed.")
+                            continue
+                        for lbl in required_labels:
+                            if states[lbl] == "missing" and pr_states[lbl] == "green":
+                                states[lbl] = "green"
+                        if all(states[lbl] == "green" for lbl in required_labels):
+                            msg = (
+                                f"all {len(required_labels)} required check(s) already green on PR "
+                                f"#{pr.get('number')} head {head_sha[:12]} (identical Git tree {target_tree[:12]})"
+                            )
+                            print(f"PASS Tree-SHA reuse: {msg}; auto-skipping.")
+                            _write(False, msg)
+                            raise SystemExit(0)
+            except Exception as exc:
+                print(f"::warning::Tree-SHA reuse lookup failed for {sha}: {exc}. Failing closed.")
+
+        print("Required green check coverage not present on this commit or identical tree; running checks:")
+        for item in issues:
+            print(f"  - {item}")
+        _write(True, "; ".join(issues) or "missing required checks")
+        PY

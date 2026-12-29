@@ -1,4 +1,4 @@
-# External Customer GCP Starter (`shawnholman/saas-core-infra` @ `infra-v0.12.0`)
+# External Customer GCP Starter (`shawnholman/saas-core-infra` @ `infra-v0.13.0`)
 
 Turnkey single-stack Terraform blueprint for deploying a host application backed by **SaaS Core** into **your own Google Cloud project** — with zero access to the private SaaS Core repository or vendor GCP project.
 
@@ -100,7 +100,7 @@ permissions:
 
 jobs:
   build:
-    uses: shawnholman/saas-core-infra/.github/workflows/reusable-build-image.yml@infra-v0.12.0
+    uses: shawnholman/saas-core-infra/.github/workflows/reusable-build-image.yml@infra-v0.13.0
     with:
       image_name: "my-saas-app"
       gar_repository: "${{ vars.GAR_REPOSITORY }}"
@@ -114,7 +114,7 @@ jobs:
 
   deploy-staging:
     needs: [build]
-    uses: shawnholman/saas-core-infra/.github/workflows/reusable-deploy-stage.yml@infra-v0.12.0
+    uses: shawnholman/saas-core-infra/.github/workflows/reusable-deploy-stage.yml@infra-v0.13.0
     with:
       environment_name: "staging"
       gcp_project_id: ${{ vars.GCP_PROJECT_ID }}
@@ -131,7 +131,7 @@ jobs:
   deploy-production:
     needs: [build, deploy-staging]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.skip_prod_promotion != true }}
-    uses: shawnholman/saas-core-infra/.github/workflows/reusable-deploy-stage.yml@infra-v0.12.0
+    uses: shawnholman/saas-core-infra/.github/workflows/reusable-deploy-stage.yml@infra-v0.13.0
     with:
       environment_name: "production"
       gcp_project_id: ${{ vars.GCP_PROJECT_ID }}

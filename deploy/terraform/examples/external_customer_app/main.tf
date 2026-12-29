@@ -63,7 +63,7 @@ locals {
 # 1. Customer-Owned GCP Project Foundation (VPC, WIF Pool, Optional Cloud SQL)
 #    Runs strictly inside YOUR GCP project with zero vendor remote-state access.
 module "foundation" {
-  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_foundation?ref=infra-v0.12.0"
+  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_foundation?ref=infra-v0.13.0"
 
   project_id                   = var.project_id
   region                       = var.region
@@ -93,7 +93,7 @@ module "foundation" {
 
 # 2. Decoupled SaaS Core Platform Context (Public HTTPS ES256 JWKS — zero vendor state)
 module "saas" {
-  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_context?ref=infra-v0.12.0"
+  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_context?ref=infra-v0.13.0"
 
   site_id                  = var.site_id
   envs                     = local.active_envs
@@ -113,7 +113,7 @@ module "saas" {
 #    after initial terraform apply. Keeping EXTERNAL_DATABASE_URL disjoint from Cloud SQL's
 #    <APP>_DATABASE_URL_<ENV> secrets prevents Secret Manager ID collisions on tier upgrades.
 module "secrets" {
-  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_secrets?ref=infra-v0.12.0"
+  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_secrets?ref=infra-v0.13.0"
 
   project_id     = module.saas.foundation.project_id
   app_name       = var.app_name
@@ -126,7 +126,7 @@ module "secrets" {
 
 # 4. Cloud Run v2 Services, Migration Job, Keyless WIF Deployer & Optional $0/mo Custom Domains
 module "app" {
-  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_app?ref=infra-v0.12.0"
+  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_app?ref=infra-v0.13.0"
 
   app_name                     = var.app_name
   site_id                      = var.site_id
@@ -202,7 +202,7 @@ module "app" {
 
 # 5. Cloud Monitoring Uptime Checks, Cloud SQL Saturation & Error/Latency Alerts
 module "monitoring" {
-  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_monitoring?ref=infra-v0.12.0"
+  source = "git::https://github.com/shawnholman/saas-core-infra.git//deploy/terraform/modules/saas_gcp_monitoring?ref=infra-v0.13.0"
 
   project_id               = module.saas.foundation.project_id
   region                   = module.saas.foundation.region

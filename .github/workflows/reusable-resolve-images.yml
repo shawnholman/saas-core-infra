@@ -39,6 +39,16 @@ on:
         required: false
         default: false
         type: boolean
+      required_checks_json:
+        description: "Optional JSON array of required check-run job names, or JSON object mapping image key -> check-run name(s) (evaluates only keys with rebuild=true; fails closed on unmapped changed keys) inside this job (0 extra VMs)"
+        required: false
+        default: "[]"
+        type: string
+      invalidating_checks_json:
+        description: "Optional JSON array of additional GitHub Actions check-run names whose newer non-success invalidates check reuse"
+        required: false
+        default: "[]"
+        type: string
     outputs:
       rebuild_map_json:
         description: "JSON map of image key -> boolean rebuild required"
@@ -49,9 +59,17 @@ on:
       changed_count:
         description: "Number of images that require rebuilding"
         value: ${{ jobs.resolve.outputs.changed_count }}
+      checks_reusable:
+        description: "true when all required_checks_json entries already succeeded on this exact commit SHA or an identical squash-merged PR Git tree (false when omitted or fail-closed)"
+        value: ${{ jobs.resolve.outputs.checks_reusable }}
+      checks_reuse_reason:
+        description: "Short human-readable explanation of the checks_reusable decision"
+        value: ${{ jobs.resolve.outputs.checks_reuse_reason }}
 
 permissions:
   contents: read
+  checks: read
+  pull-requests: read
   id-token: write
 
 jobs:
@@ -63,6 +81,8 @@ jobs:
       rebuild_map_json: ${{ steps.resolve.outputs.rebuild_map_json }}
       reuse_refs_json: ${{ steps.resolve.outputs.reuse_refs_json }}
       changed_count: ${{ steps.resolve.outputs.changed_count }}
+      checks_reusable: ${{ steps.check-reuse.outputs.checks_reusable || 'false' }}
+      checks_reuse_reason: ${{ steps.check-reuse.outputs.checks_reuse_reason || 'not configured' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -302,4 +322,226 @@ jobs:
               fh.write(f"rebuild_map_json<<{delim}\n{json.dumps(rebuild_map, separators=(',', ':'))}\n{delim}\n")
               fh.write(f"reuse_refs_json<<{delim}\n{json.dumps(reuse_refs, separators=(',', ':'))}\n{delim}\n")
               fh.write(f"changed_count={changed_count}\n")
+          PY
+
+      - name: Check Existing Green CI Results for SHA / Identical Git Tree (Fail-Closed)
+        id: check-reuse
+        if: ${{ inputs.required_checks_json != '' && inputs.required_checks_json != '[]' && inputs.required_checks_json != '{}' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          REQUIRED_CHECKS_JSON: ${{ inputs.required_checks_json }}
+          INVALIDATING_CHECKS_JSON: ${{ inputs.invalidating_checks_json }}
+          REBUILD_MAP_JSON: ${{ steps.resolve.outputs.rebuild_map_json }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+          REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+          repo = os.environ.get("REPO", "").strip()
+          sha = os.environ.get("SHA", "").strip()
+          token = os.environ.get("GH_TOKEN", "").strip()
+          out_path = os.environ["GITHUB_OUTPUT"]
+
+          def _write(reusable: bool, reason: str) -> None:
+              clean_reason = " ".join(reason.splitlines()).strip()[:240]
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"checks_reusable={'true' if reusable else 'false'}\n")
+                  fh.write(f"checks_reuse_reason={clean_reason}\n")
+
+          try:
+              raw_req = json.loads(os.environ.get("REQUIRED_CHECKS_JSON", "[]") or "[]")
+              raw_inv = json.loads(os.environ.get("INVALIDATING_CHECKS_JSON", "[]") or "[]")
+              if not isinstance(raw_inv, list):
+                  raise ValueError("invalidating_checks_json must be a JSON array")
+              invalidating_extra = [str(x).strip() for x in raw_inv if str(x).strip()]
+              if isinstance(raw_req, list):
+                  required_labels = [str(x).strip() for x in raw_req if str(x).strip()]
+              elif isinstance(raw_req, dict):
+                  rebuild_map = json.loads(os.environ.get("REBUILD_MAP_JSON", "{}") or "{}")
+                  if not isinstance(rebuild_map, dict):
+                      raise ValueError("rebuild_map_json must be a JSON object")
+                  changed_keys = [k for k, v in rebuild_map.items() if v is True]
+                  if not changed_keys:
+                      _write(False, "no changed images require checks")
+                      raise SystemExit(0)
+                  collected: list[str] = []
+                  for changed_key in changed_keys:
+                      mapped = raw_req.get(changed_key)
+                      if isinstance(mapped, str):
+                          labels = [mapped.strip()] if mapped.strip() else []
+                      elif isinstance(mapped, list):
+                          labels = [str(x).strip() for x in mapped if str(x).strip()]
+                      else:
+                          labels = []
+                      if not labels:
+                          raise ValueError(f"unmapped changed image key: {changed_key}")
+                      collected.extend(labels)
+                  required_labels = list(dict.fromkeys(collected))
+              else:
+                  raise ValueError("required_checks_json must be a JSON array or object map")
+          except SystemExit:
+              raise
+          except Exception as exc:
+              print(f"::warning::Invalid check-reuse JSON input: {exc}. Failing closed.")
+              _write(False, f"invalid check-reuse input: {exc}")
+              raise SystemExit(0)
+
+          if not required_labels:
+              _write(False, "no required checks configured")
+              raise SystemExit(0)
+          if not token or not REPO_RE.fullmatch(repo) or not SHA_RE.fullmatch(sha):
+              print("::warning::Invalid repository, token, or commit SHA; failing closed.")
+              _write(False, "invalid repository, token, or commit SHA")
+              raise SystemExit(0)
+
+          all_tracked = tuple(dict.fromkeys([*required_labels, *invalidating_extra]))
+
+          def _gh_json(endpoint: str, *, paginate: bool = False) -> object:
+              cmd = ["gh", "api"]
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              cmd.append(endpoint)
+              raw = subprocess.check_output(cmd, text=True)
+              return json.loads(raw)
+
+          def _fetch_check_runs(commit_sha: str) -> list[dict[str, object]]:
+              pages = _gh_json(
+                  f"repos/{repo}/commits/{commit_sha}/check-runs?per_page=100",
+                  paginate=True,
+              )
+              return [
+                  cr
+                  for page in (pages if isinstance(pages, list) else [])
+                  if isinstance(page, dict)
+                  for cr in (page.get("check_runs") or [])
+                  if isinstance(cr, dict)
+              ]
+
+          def _evaluate(check_runs: list[dict[str, object]]) -> tuple[dict[str, str], bool, list[str]]:
+              latest_by_label: dict[str, dict[str, object]] = {}
+              for cr in check_runs:
+                  if cr.get("conclusion") == "skipped":
+                      continue
+                  app = cr.get("app")
+                  if app is not None and (not isinstance(app, dict) or app.get("slug") != "github-actions"):
+                      continue
+                  name = str(cr.get("name", ""))
+                  for label in all_tracked:
+                      if name == label or name.endswith(f" / {label}"):
+                          sort_key = (str(cr.get("completed_at") or ""), int(cr.get("id") or 0))
+                          prev = latest_by_label.get(label)
+                          if prev is None or sort_key > prev["_sort_key"]:
+                              latest_by_label[label] = {
+                                  "status": cr.get("status"),
+                                  "conclusion": cr.get("conclusion"),
+                                  "name": name,
+                                  "_sort_key": sort_key,
+                              }
+
+              states: dict[str, str] = {}
+              issues: list[str] = []
+              max_green_key: tuple[str, int] | None = None
+              for label in required_labels:
+                  entry = latest_by_label.get(label)
+                  if entry is None:
+                      states[label] = "missing"
+                      issues.append(f"{label}: missing")
+                  elif entry["status"] != "completed" or entry["conclusion"] != "success":
+                      states[label] = "failed"
+                      issues.append(
+                          f"{label}: status={entry['status']} conclusion={entry['conclusion']}"
+                      )
+                  else:
+                      states[label] = "green"
+                      sk = entry["_sort_key"]
+                      if isinstance(sk, tuple) and (max_green_key is None or sk > max_green_key):
+                          max_green_key = sk
+
+              invalidated = False
+              for extra in invalidating_extra:
+                  entry = latest_by_label.get(extra)
+                  if entry is None:
+                      continue
+                  if entry["status"] != "completed" or entry["conclusion"] != "success":
+                      sk = entry["_sort_key"]
+                      if max_green_key is None or (isinstance(sk, tuple) and sk > max_green_key):
+                          invalidated = True
+                          issues.append(
+                              f"{extra}: newer run status={entry['status']} conclusion={entry['conclusion']}"
+                          )
+              return (states, invalidated, issues)
+
+          def _get_tree_sha(commit_sha: str) -> str:
+              commit_obj = _gh_json(f"repos/{repo}/git/commits/{commit_sha}")
+              if not isinstance(commit_obj, dict):
+                  return ""
+              tree = commit_obj.get("tree")
+              if not isinstance(tree, dict):
+                  return ""
+              return str(tree.get("sha") or "").strip()
+
+          try:
+              direct_runs = _fetch_check_runs(sha)
+          except Exception as exc:
+              print(f"::warning::Unable to inspect check runs for {sha}: {exc}. Failing closed.")
+              _write(False, f"check-runs lookup failed: {exc}")
+              raise SystemExit(0)
+
+          states, invalidated, issues = _evaluate(direct_runs)
+          if not invalidated and all(states[lbl] == "green" for lbl in required_labels):
+              msg = f"all {len(required_labels)} required check(s) already green on exact commit {sha[:12]}"
+              print(f"PASS SHA reuse: {msg}")
+              _write(True, msg)
+              raise SystemExit(0)
+
+          has_direct_failure = invalidated or any(states[lbl] == "failed" for lbl in required_labels)
+          if not has_direct_failure and any(states[lbl] == "missing" for lbl in required_labels):
+              try:
+                  target_tree = _get_tree_sha(sha)
+                  pulls = _gh_json(f"repos/{repo}/commits/{sha}/pulls?per_page=20")
+                  if target_tree and isinstance(pulls, list):
+                      for pr in pulls:
+                          if not isinstance(pr, dict):
+                              continue
+                          if not pr.get("merged_at") or str(pr.get("merge_commit_sha") or "") != sha:
+                              continue
+                          head = pr.get("head")
+                          head_sha = str(head.get("sha") or "").strip() if isinstance(head, dict) else ""
+                          if not head_sha or head_sha == sha:
+                              continue
+                          head_tree = _get_tree_sha(head_sha)
+                          if head_tree != target_tree:
+                              print(
+                                  f"PR #{pr.get('number')} head {head_sha[:12]} tree ({head_tree[:12]}) "
+                                  f"!= merge commit {sha[:12]} tree ({target_tree[:12]}); failing closed."
+                              )
+                              continue
+                          pr_states, pr_invalidated, _ = _evaluate(_fetch_check_runs(head_sha))
+                          if pr_invalidated:
+                              continue
+                          for lbl in required_labels:
+                              if states[lbl] == "missing" and pr_states[lbl] == "green":
+                                  states[lbl] = "green"
+                          if all(states[lbl] == "green" for lbl in required_labels):
+                              msg = (
+                                  f"all {len(required_labels)} required check(s) already green on PR "
+                                  f"#{pr.get('number')} head {head_sha[:12]} (identical Git tree {target_tree[:12]})"
+                              )
+                              print(f"PASS Tree-SHA reuse: {msg}")
+                              _write(True, msg)
+                              raise SystemExit(0)
+              except Exception as exc:
+                  print(f"::warning::Tree-SHA reuse lookup failed for {sha}: {exc}. Failing closed.")
+
+          print("Required green check coverage not present on this commit or identical tree; failing closed:")
+          for item in issues:
+              print(f"  - {item}")
+          _write(False, "; ".join(issues) or "missing required checks")
           PY
