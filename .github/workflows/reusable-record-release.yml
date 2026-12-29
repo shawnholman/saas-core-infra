@@ -1,0 +1,402 @@
+name: Reusable Opt-In Production GitHub Release Recorder
+
+on:
+  workflow_call:
+    inputs:
+      environment_name:
+        description: "Deployed environment label (e.g. production, staging)"
+        required: false
+        default: "production"
+        type: string
+      tag_prefix:
+        description: "Tag prefix for automatic deploy tags (<tag_prefix>-YYYY.MM.DD-<sha7>)"
+        required: false
+        default: "prod"
+        type: string
+      explicit_tag:
+        description: "Optional explicit release tag (e.g. v1.4.0); overrides automatic deploy-tag naming when set"
+        required: false
+        default: ""
+        type: string
+      mark_latest:
+        description: "Mark the GitHub Release as Latest (true for hosted apps; false for repos with a separate SDK v* track)"
+        required: false
+        default: true
+        type: boolean
+      title_prefix:
+        description: "Optional display prefix for the GitHub Release title (e.g. SaaS Core Production)"
+        required: false
+        default: ""
+        type: string
+      primary_url:
+        description: "Optional HTTPS URL of the primary deployed service"
+        required: false
+        default: ""
+        type: string
+      deployed_summary_json:
+        description: "Optional deployed_summary_json output from reusable-deploy-stage.yml"
+        required: false
+        default: ""
+        type: string
+    outputs:
+      release_tag:
+        description: "GitHub Release tag created or reused for this commit"
+        value: ${{ jobs.record.outputs.release_tag }}
+      created:
+        description: "true when a new GitHub Release was created; false when skipped idempotently"
+        value: ${{ jobs.record.outputs.created }}
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    name: "Record GitHub Release (${{ inputs.environment_name }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      release_tag: ${{ steps.record.outputs.release_tag }}
+      created: ${{ steps.record.outputs.created }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Record Idempotent Production GitHub Release
+        id: record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+          TAG_PREFIX: ${{ inputs.tag_prefix }}
+          EXPLICIT_TAG: ${{ inputs.explicit_tag }}
+          MARK_LATEST: ${{ inputs.mark_latest }}
+          TITLE_PREFIX: ${{ inputs.title_prefix }}
+          PRIMARY_URL: ${{ inputs.primary_url }}
+          DEPLOYED_SUMMARY_JSON: ${{ inputs.deployed_summary_json }}
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          import json
+          import os
+          import re
+          import subprocess
+
+          ENV_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}\Z")
+          TAG_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]{0,15}\Z")
+          EXPLICIT_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+          SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}\Z")
+          TITLE_PREFIX_RE = re.compile(r"^[A-Za-z0-9 ._:/()-]{0,64}\Z")
+          HTTPS_URL_RE = re.compile(
+              r"^https://(?P<host>(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
+              r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?::\d{1,5})?"
+              r"(?:/[A-Za-z0-9._~:/?#@!$&*+,;=%-]*)?\Z"
+          )
+          TARGET_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}\Z")
+          DIGEST_REF_RE = re.compile(
+              r"^[a-z0-9-]+-docker\.pkg\.dev/[a-z0-9-]+/[a-z0-9_-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}\Z"
+          )
+          SEMVER_TAG_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*?)(\d+)\.(\d+)\.(\d+)\Z")
+          VALID_ACTIONS = frozenset({"executed", "updated", "deployed", "skipped_unchanged"})
+
+          env_name = os.environ.get("ENVIRONMENT_NAME", "production").strip()
+          if not ENV_NAME_RE.fullmatch(env_name):
+              raise SystemExit(f"Invalid environment_name: {env_name!r}")
+
+          tag_prefix = os.environ.get("TAG_PREFIX", "prod").strip()
+          if not TAG_PREFIX_RE.fullmatch(tag_prefix):
+              raise SystemExit(f"Invalid tag_prefix: {tag_prefix!r}")
+
+          explicit_tag = os.environ.get("EXPLICIT_TAG", "").strip()
+          if explicit_tag:
+              if (
+                  not EXPLICIT_TAG_RE.fullmatch(explicit_tag)
+                  or ".." in explicit_tag
+                  or explicit_tag.endswith(".")
+              ):
+                  raise SystemExit(f"Invalid explicit_tag: {explicit_tag!r}")
+
+          commit_sha = os.environ.get("COMMIT_SHA", "").strip().lower()
+          if not SHA_RE.fullmatch(commit_sha):
+              raise SystemExit(f"Invalid commit_sha: {commit_sha!r}")
+
+          raw_mark_latest = os.environ.get("MARK_LATEST", "true").strip().lower()
+          if raw_mark_latest not in ("true", "false"):
+              raise SystemExit(f"Invalid mark_latest: {raw_mark_latest!r}")
+          mark_latest = raw_mark_latest == "true"
+
+          title_prefix = os.environ.get("TITLE_PREFIX", "").strip()
+          if title_prefix and not TITLE_PREFIX_RE.fullmatch(title_prefix):
+              raise SystemExit(f"Invalid title_prefix: {title_prefix!r}")
+
+          primary_url = os.environ.get("PRIMARY_URL", "").strip()
+          if primary_url:
+              m_url = HTTPS_URL_RE.fullmatch(primary_url)
+              if not m_url or len(primary_url) > 512 or len(m_url.group("host")) > 253:
+                  raise SystemExit(
+                      f"Invalid primary_url (must be bounded strict https:// URL): {primary_url!r}"
+                  )
+
+          raw_summary = os.environ.get("DEPLOYED_SUMMARY_JSON", "").strip()
+          deployed_summary: list[dict[str, object]] = []
+          if raw_summary:
+              try:
+                  parsed_summary = json.loads(raw_summary)
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(f"Invalid deployed_summary_json: {exc}") from exc
+              if not isinstance(parsed_summary, list) or len(parsed_summary) > 64:
+                  raise SystemExit("deployed_summary_json must be a JSON array of at most 64 targets")
+              for idx, entry in enumerate(parsed_summary):
+                  if not isinstance(entry, dict):
+                      raise SystemExit(f"deployed_summary_json[{idx}] must be an object")
+                  kind = str(entry.get("kind", "")).strip()
+                  name = str(entry.get("name", "")).strip()
+                  action = str(entry.get("action", "")).strip()
+                  image_ref = str(entry.get("image_ref", "")).strip()
+                  raw_smoke = entry.get("smoke_checks_passed", 0)
+                  if kind not in ("job", "service"):
+                      raise SystemExit(f"deployed_summary_json[{idx}].kind invalid: {kind!r}")
+                  if not TARGET_NAME_RE.fullmatch(name):
+                      raise SystemExit(f"deployed_summary_json[{idx}].name invalid: {name!r}")
+                  if action not in VALID_ACTIONS:
+                      raise SystemExit(f"deployed_summary_json[{idx}].action invalid: {action!r}")
+                  if not DIGEST_REF_RE.fullmatch(image_ref):
+                      raise SystemExit(f"deployed_summary_json[{idx}].image_ref invalid: {image_ref!r}")
+                  if isinstance(raw_smoke, bool) or not isinstance(raw_smoke, int) or raw_smoke < 0:
+                      raise SystemExit(f"deployed_summary_json[{idx}].smoke_checks_passed invalid: {raw_smoke!r}")
+                  deployed_summary.append(
+                      {
+                          "kind": kind,
+                          "name": name,
+                          "action": action,
+                          "image_ref": image_ref,
+                          "smoke_checks_passed": raw_smoke,
+                      }
+                  )
+
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip().lower()
+          if not head_sha.startswith(commit_sha):
+              raise SystemExit(
+                  f"Checked-out HEAD ({head_sha}) does not match COMMIT_SHA ({commit_sha})"
+              )
+          sha7 = head_sha[:7]
+
+          def gh_release_exists(tag: str) -> bool:
+              proc = subprocess.run(
+                  ["gh", "release", "view", tag],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode == 0:
+                  return True
+              combined = f"{proc.stdout}\n{proc.stderr}".lower()
+              if "release not found" in combined or "not found" in combined or "http 404" in combined:
+                  return False
+              raise SystemExit(
+                  f"Failed to query GitHub Release state for {tag!r} (exit {proc.returncode}): "
+                  f"{proc.stderr.strip() or proc.stdout.strip()}"
+              )
+
+          def list_tags_by_pattern(pattern: str) -> list[tuple[str, str]]:
+              out = subprocess.check_output(
+                  [
+                      "git",
+                      "for-each-ref",
+                      "--sort=-refname",
+                      "--sort=-creatordate",
+                      "--format=%(refname:short)\t%(*objectname)\t%(objectname)",
+                      f"refs/tags/{pattern}",
+                  ],
+                  text=True,
+              )
+              result: list[tuple[str, str]] = []
+              for line in out.splitlines():
+                  if not line.strip():
+                      continue
+                  parts = line.split("\t")
+                  if len(parts) != 3:
+                      continue
+                  t_name, peeled, obj = parts
+                  t_commit = (peeled or obj).strip().lower()
+                  result.append((t_name.strip(), t_commit))
+              return result
+
+          def write_outputs(tag: str, created: bool) -> None:
+              out_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+              if out_path:
+                  with open(out_path, "a", encoding="utf-8") as fh:
+                      fh.write(f"release_tag={tag}\n")
+                      fh.write(f"created={'true' if created else 'false'}\n")
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+              if summary_path:
+                  status_text = "Created" if created else "Already recorded (skipped)"
+                  with open(summary_path, "a", encoding="utf-8") as sfh:
+                      sfh.write(
+                          f"### Release Record (`{env_name}`)\n\n"
+                          f"- **Status:** {status_text}\n"
+                          f"- **Tag:** `{tag}`\n"
+                          f"- **Commit:** `{sha7}`\n"
+                          f"- **Marked Latest:** `{'true' if mark_latest else 'false'}`\n\n"
+                      )
+
+          def _short_image_ref(ref: str) -> str:
+              repo_part, digest_part = ref.split("@sha256:", 1)
+              short_repo = "/".join(repo_part.split("/")[-2:])
+              return f"{short_repo}@sha256:{digest_part[:12]}…"
+
+          prev_tag = ""
+          if explicit_tag:
+              tag_name = explicit_tag
+              # Always verify local git tag target BEFORE checking GitHub Release existence so a stale
+              # tag on a different commit (or a tagless/draft release) fails closed.
+              verify_proc = subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag_name}^{{commit}}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              tag_exists_locally = verify_proc.returncode == 0
+              if tag_exists_locally:
+                  existing_commit = verify_proc.stdout.strip().lower()
+                  if existing_commit != head_sha:
+                      raise SystemExit(
+                          f"Existing tag {tag_name!r} points to {existing_commit}, not HEAD ({head_sha})"
+                      )
+
+              if gh_release_exists(tag_name):
+                  if not tag_exists_locally:
+                      raise SystemExit(
+                          f"GitHub Release {tag_name!r} exists without a verified git tag at HEAD ({head_sha})"
+                      )
+                  print(f"GitHub Release {tag_name} already exists on HEAD ({sha7}); skipping.")
+                  write_outputs(tag_name, created=False)
+                  raise SystemExit(0)
+
+              m_sem = SEMVER_TAG_RE.fullmatch(tag_name)
+              if m_sem:
+                  sem_prefix = m_sem.group(1)
+                  cur_ver = (int(m_sem.group(2)), int(m_sem.group(3)), int(m_sem.group(4)))
+                  candidates: list[tuple[tuple[int, int, int], str]] = []
+                  for candidate_tag, _ in list_tags_by_pattern(f"{sem_prefix}*"):
+                      m_cand = SEMVER_TAG_RE.fullmatch(candidate_tag)
+                      if m_cand and m_cand.group(1) == sem_prefix:
+                          cand_ver = (int(m_cand.group(2)), int(m_cand.group(3)), int(m_cand.group(4)))
+                          if cand_ver < cur_ver:
+                              candidates.append((cand_ver, candidate_tag))
+                  if candidates:
+                      prev_tag = max(candidates, key=lambda item: item[0])[1]
+              else:
+                  m_lead = re.match(r"^([^0-9]+)", tag_name)
+                  if m_lead:
+                      lead_prefix = m_lead.group(1)
+                      transitions_to_digit = (
+                          len(lead_prefix) < len(tag_name) and tag_name[len(lead_prefix)].isdigit()
+                      )
+                      for candidate_tag, candidate_commit in list_tags_by_pattern(f"{lead_prefix}*"):
+                          if not EXPLICIT_TAG_RE.fullmatch(candidate_tag):
+                              continue
+                          if transitions_to_digit and not (
+                              len(lead_prefix) < len(candidate_tag)
+                              and candidate_tag[len(lead_prefix)].isdigit()
+                          ):
+                              continue
+                          if candidate_tag != tag_name and candidate_commit != head_sha:
+                              prev_tag = candidate_tag
+                              break
+          else:
+              # Filter strictly to canonical auto-format tags for this exact tag_prefix so sibling
+              # hyphenated tracks (e.g. prod-eu-*) or arbitrary manual tags never collide.
+              auto_track_re = re.compile(
+                  rf"^{re.escape(tag_prefix)}-\d{{4}}\.\d{{2}}\.\d{{2}}-[0-9a-f]{{7,40}}\Z"
+              )
+              track_tags = [
+                  (t_name, t_commit)
+                  for t_name, t_commit in list_tags_by_pattern(f"{tag_prefix}-*")
+                  if auto_track_re.fullmatch(t_name)
+              ]
+              # Idempotent per commit SHA: skip if any existing tag in this prefix track at HEAD already has a Release.
+              for existing_tag, existing_commit in track_tags:
+                  if existing_commit == head_sha and gh_release_exists(existing_tag):
+                      print(
+                          f"GitHub Release {existing_tag} already recorded for commit {sha7}; skipping."
+                      )
+                      write_outputs(existing_tag, created=False)
+                      raise SystemExit(0)
+
+              for candidate_tag, candidate_commit in track_tags:
+                  if candidate_commit != head_sha:
+                      prev_tag = candidate_tag
+                      break
+
+              utc_date = datetime.now(timezone.utc).strftime("%Y.%m.%d")
+              tag_name = f"{tag_prefix}-{utc_date}-{sha7}"
+              existing_same_name = subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag_name}^{{commit}}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if existing_same_name.returncode == 0:
+                  existing_commit = existing_same_name.stdout.strip().lower()
+                  if existing_commit != head_sha:
+                      raise SystemExit(
+                          f"Tag {tag_name!r} already exists on different commit {existing_commit} != {head_sha}"
+                      )
+
+          release_title = f"{title_prefix} {tag_name}" if title_prefix else tag_name
+          notes_lines = [
+              f"### Deployed Release (`{env_name}`)",
+              "",
+              f"- **Environment:** `{env_name}`",
+              f"- **Commit:** `{head_sha}`",
+          ]
+          if primary_url:
+              notes_lines.append(f"- **Primary URL:** {primary_url}")
+          if deployed_summary:
+              notes_lines.extend(
+                  [
+                      "",
+                      "| Target | Kind | Action | Image Digest | Smoke Checks |",
+                      "| :--- | :--- | :--- | :--- | :--- |",
+                  ]
+              )
+              for row in deployed_summary:
+                  smoke_cell = (
+                      f"`{row['smoke_checks_passed']} passed`"
+                      if row["kind"] == "service" and int(row["smoke_checks_passed"]) > 0
+                      else "—"
+                  )
+                  notes_lines.append(
+                      f"| `{row['name']}` | `{row['kind']}` | `{row['action']}` "
+                      f"| `{_short_image_ref(str(row['image_ref']))}` | {smoke_cell} |"
+                  )
+          notes_header = "\n".join(notes_lines)
+
+          gh_cmd = [
+              "gh",
+              "release",
+              "create",
+              tag_name,
+              "--target",
+              head_sha,
+              "--title",
+              release_title,
+              "--notes",
+              notes_header,
+              "--generate-notes",
+              f"--latest={'true' if mark_latest else 'false'}",
+          ]
+          if prev_tag:
+              gh_cmd.extend(["--notes-start-tag", prev_tag])
+
+          subprocess.run(gh_cmd, check=True)
+          print(
+              f"Created GitHub Release {tag_name} "
+              f"(commit={sha7}, prev={prev_tag or 'none'}, latest={'true' if mark_latest else 'false'})."
+          )
+          write_outputs(tag_name, created=True)
+          PY

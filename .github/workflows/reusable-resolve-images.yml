@@ -1,0 +1,305 @@
+name: Reusable Image Change Resolver & Immutable Digest Reuser
+
+on:
+  workflow_call:
+    inputs:
+      gar_repository:
+        description: "Full Artifact Registry Docker repository path (e.g. us-east1-docker.pkg.dev/my-gcp-project/my-app-repo)"
+        required: true
+        type: string
+      gcp_region:
+        description: "GCP region for Artifact Registry and Cloud Run describe calls"
+        required: false
+        default: "us-east1"
+        type: string
+      gcp_project_id:
+        description: "Optional GCP project ID used to emit warnings when prod lags behind reused staging digests"
+        required: false
+        default: ""
+        type: string
+      workload_identity_provider:
+        description: "Full GCP Workload Identity Provider resource name"
+        required: true
+        type: string
+      service_account:
+        description: "GCP deployer service account email authorized via WIF"
+        required: true
+        type: string
+      images_spec_json:
+        description: "JSON array of {key, image_name, paths: [...], prod_service?: string}"
+        required: true
+        type: string
+      base_tag:
+        description: "Mutable baseline tag published alongside sha-<40hex> (default: staging-latest)"
+        required: false
+        default: "staging-latest"
+        type: string
+      force_rebuild_all:
+        description: "Force rebuilding every image regardless of git diff"
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      rebuild_map_json:
+        description: "JSON map of image key -> boolean rebuild required"
+        value: ${{ jobs.resolve.outputs.rebuild_map_json }}
+      reuse_refs_json:
+        description: "JSON map of image key -> immutable @sha256 URI (empty string when rebuild is true)"
+        value: ${{ jobs.resolve.outputs.reuse_refs_json }}
+      changed_count:
+        description: "Number of images that require rebuilding"
+        value: ${{ jobs.resolve.outputs.changed_count }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  resolve:
+    name: "Resolve Changed Images & Reusable Digests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rebuild_map_json: ${{ steps.resolve.outputs.rebuild_map_json }}
+      reuse_refs_json: ${{ steps.resolve.outputs.reuse_refs_json }}
+      changed_count: ${{ steps.resolve.outputs.changed_count }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Authenticate to Google Cloud via Keyless WIF
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.service_account }}
+
+      - name: Diff Changed Paths Against Baseline Image Tags (Fail-Closed)
+        id: resolve
+        env:
+          GAR_REPOSITORY: ${{ inputs.gar_repository }}
+          GCP_REGION: ${{ inputs.gcp_region }}
+          GCP_PROJECT_ID: ${{ inputs.gcp_project_id }}
+          IMAGES_SPEC_JSON: ${{ inputs.images_spec_json }}
+          BASE_TAG: ${{ inputs.base_tag }}
+          FORCE_REBUILD_ALL: ${{ inputs.force_rebuild_all }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import uuid
+
+          GAR_RE = re.compile(r"^[a-z0-9][a-z0-9-]*-docker\.pkg\.dev/[a-z0-9-]+/[a-z0-9_-]+$")
+          REGION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
+          PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,30}$")
+          KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+          IMAGE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}$")
+          TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+          SHA_TAG_RE = re.compile(r"^sha-([0-9a-f]{40})$")
+          DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+          SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+
+          gar_repo = os.environ["GAR_REPOSITORY"].strip().rstrip("/")
+          region = os.environ["GCP_REGION"].strip()
+          project_id = os.environ.get("GCP_PROJECT_ID", "").strip()
+          base_tag = os.environ["BASE_TAG"].strip()
+          force_all = os.environ.get("FORCE_REBUILD_ALL", "false").strip().lower() == "true"
+
+          if not GAR_RE.fullmatch(gar_repo):
+              raise SystemExit(f"Invalid gar_repository: {gar_repo!r}")
+          if not REGION_RE.fullmatch(region):
+              raise SystemExit(f"Invalid gcp_region: {region!r}")
+          if project_id and not PROJECT_RE.fullmatch(project_id):
+              raise SystemExit(f"Invalid gcp_project_id: {project_id!r}")
+          if not TAG_RE.fullmatch(base_tag):
+              raise SystemExit(f"Invalid base_tag: {base_tag!r}")
+
+          specs = json.loads(os.environ["IMAGES_SPEC_JSON"])
+          if not isinstance(specs, list) or not specs:
+              raise SystemExit("images_spec_json must be a non-empty JSON array.")
+
+          seen_keys: set[str] = set()
+          validated: list[dict[str, object]] = []
+          for idx, item in enumerate(specs):
+              if not isinstance(item, dict):
+                  raise SystemExit(f"images_spec_json[{idx}] must be an object.")
+              key = str(item.get("key", "")).strip()
+              image_name = str(item.get("image_name", "")).strip()
+              paths = item.get("paths")
+              prod_service = str(item.get("prod_service", "") or "").strip()
+              if not KEY_RE.fullmatch(key) or key in seen_keys:
+                  raise SystemExit(f"Invalid or duplicate image key: {key!r}")
+              if not IMAGE_NAME_RE.fullmatch(image_name):
+                  raise SystemExit(f"Invalid image_name for {key!r}: {image_name!r}")
+              if prod_service and not SERVICE_NAME_RE.fullmatch(prod_service):
+                  raise SystemExit(f"Invalid prod_service for {key!r}: {prod_service!r}")
+              if not isinstance(paths, list) or not paths:
+                  raise SystemExit(f"images_spec_json[{idx}].paths must be a non-empty list.")
+              clean_paths: list[str] = []
+              for raw_p in paths:
+                  p = str(raw_p).strip()
+                  if not p or p.startswith(("-", ":")) or "\x00" in p or "\n" in p or "\r" in p:
+                      raise SystemExit(f"Invalid pathspec for {key!r}: {raw_p!r}")
+                  clean_paths.append(p)
+              seen_keys.add(key)
+              validated.append(
+                  {
+                      "key": key,
+                      "image_name": image_name,
+                      "paths": clean_paths,
+                      "prod_service": prod_service,
+                  }
+              )
+
+          def list_tags(image_base: str) -> list[dict[str, object]]:
+              cmd = [
+                  "gcloud",
+                  "artifacts",
+                  "docker",
+                  "tags",
+                  "list",
+                  image_base,
+                  "--format=json",
+                  "--quiet",
+              ]
+              proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+              if proc.returncode != 0:
+                  print(f"::warning::Failed to list tags for {image_base}: {proc.stderr.strip()[:300]}")
+                  return []
+              try:
+                  parsed = json.loads(proc.stdout or "[]")
+                  return parsed if isinstance(parsed, list) else []
+              except json.JSONDecodeError:
+                  print(f"::warning::Invalid JSON from Artifact Registry tags list for {image_base}.")
+                  return []
+
+          def is_ancestor(commit_sha: str, descendant: str = "HEAD") -> bool:
+              rc = subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", commit_sha, descendant],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              ).returncode
+              return rc == 0
+
+          def check_prod_lag(key: str, prod_service: str, reuse_ref: str) -> None:
+              if not prod_service or not project_id:
+                  return
+              cmd = [
+                  "gcloud",
+                  "run",
+                  "services",
+                  "describe",
+                  prod_service,
+                  f"--project={project_id}",
+                  f"--region={region}",
+                  "--format=json",
+                  "--quiet",
+              ]
+              proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+              if proc.returncode != 0:
+                  print(f"::warning::Could not inspect prod service {prod_service} for {key} drift check.")
+                  return
+              try:
+                  svc = json.loads(proc.stdout or "{}")
+                  if not isinstance(svc, dict):
+                      return
+                  containers = (
+                      (((svc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers")
+                      or (svc.get("template") or {}).get("containers")
+                      or []
+                  )
+                  first = containers[0] if isinstance(containers, list) and containers else {}
+                  prod_image = str((first if isinstance(first, dict) else {}).get("image", "")).strip()
+              except (json.JSONDecodeError, IndexError, TypeError, AttributeError):
+                  return
+              if prod_image and prod_image != reuse_ref:
+                  print(
+                      f"::warning::Production service '{prod_service}' ({prod_image}) lags behind "
+                      f"reused {base_tag} digest ({reuse_ref}). The prod promotion stage will "
+                      "run migrations and promote this verified staging digest to keep staging and prod in sync."
+                  )
+
+          head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          rebuild_map: dict[str, bool] = {}
+          reuse_refs: dict[str, str] = {}
+
+          for spec in validated:
+              key = str(spec["key"])
+              image_name = str(spec["image_name"])
+              paths = list(spec["paths"])
+              prod_service = str(spec["prod_service"])
+              image_base = f"{gar_repo}/{image_name}"
+
+              if force_all:
+                  print(f"[{key}] REBUILD (force_rebuild_all=true)")
+                  rebuild_map[key] = True
+                  reuse_refs[key] = ""
+                  continue
+
+              rows = list_tags(image_base)
+              base_digest = ""
+              sha_candidates: list[str] = []
+              digest_by_sha: dict[str, str] = {}
+              for row in rows:
+                  if not isinstance(row, dict):
+                      continue
+                  tag_name = str(row.get("tag", "")).rsplit("/", 1)[-1].strip()
+                  ver_name = str(row.get("version", "")).rsplit("/", 1)[-1].strip()
+                  if not DIGEST_RE.fullmatch(ver_name):
+                      continue
+                  if tag_name == base_tag:
+                      base_digest = ver_name
+                  m_sha = SHA_TAG_RE.fullmatch(tag_name)
+                  if m_sha:
+                      sha_val = m_sha.group(1)
+                      digest_by_sha[sha_val] = ver_name
+                      sha_candidates.append(sha_val)
+
+              if not base_digest:
+                  print(f"[{key}] REBUILD (missing :{base_tag} digest in {image_base})")
+                  rebuild_map[key] = True
+                  reuse_refs[key] = ""
+                  continue
+
+              matching_shas = [s for s in sha_candidates if digest_by_sha.get(s) == base_digest]
+              chosen_sha = ""
+              if head_sha in matching_shas:
+                  chosen_sha = head_sha
+              else:
+                  for cand in matching_shas:
+                      if is_ancestor(cand, "HEAD"):
+                          if not chosen_sha or is_ancestor(chosen_sha, cand):
+                              chosen_sha = cand
+
+              if not chosen_sha:
+                  print(f"[{key}] REBUILD (no ancestor sha-<40hex> tag matches :{base_tag} {base_digest[:19]})")
+                  rebuild_map[key] = True
+                  reuse_refs[key] = ""
+                  continue
+
+              diff_out = subprocess.check_output(
+                  ["git", "diff", "--name-only", chosen_sha, "HEAD", "--", *paths],
+                  text=True,
+              ).strip()
+              if diff_out:
+                  changed_lines = diff_out.splitlines()
+                  print(f"[{key}] REBUILD ({len(changed_lines)} file(s) changed since {chosen_sha[:8]}: {', '.join(changed_lines[:5])})")
+                  rebuild_map[key] = True
+                  reuse_refs[key] = ""
+              else:
+                  ref = f"{image_base}@{base_digest}"
+                  print(f"[{key}] REUSE {ref} (0 changes since {chosen_sha[:8]})")
+                  check_prod_lag(key, prod_service, ref)
+                  rebuild_map[key] = False
+                  reuse_refs[key] = ref
+
+          changed_count = sum(1 for v in rebuild_map.values() if v)
+          delim = f"EOF_{uuid.uuid4().hex}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"rebuild_map_json<<{delim}\n{json.dumps(rebuild_map, separators=(',', ':'))}\n{delim}\n")
+              fh.write(f"reuse_refs_json<<{delim}\n{json.dumps(reuse_refs, separators=(',', ':'))}\n{delim}\n")
+              fh.write(f"changed_count={changed_count}\n")
+          PY

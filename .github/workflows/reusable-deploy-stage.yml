@@ -1,0 +1,543 @@
+name: Reusable Ordered Multi-Target Cloud Run Stage Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment_name:
+        description: "GitHub Environment name controlling approval gates and deployment tracking (e.g. staging, staging1, staging2, production)"
+        required: true
+        type: string
+      gcp_project_id:
+        description: "Target GCP project ID"
+        required: true
+        type: string
+      gcp_region:
+        description: "Target GCP Cloud Run region"
+        required: false
+        default: "us-east1"
+        type: string
+      workload_identity_provider:
+        description: "Full GCP Workload Identity Provider resource name"
+        required: true
+        type: string
+      service_account:
+        description: "GCP deployer service account email authorized via WIF"
+        required: true
+        type: string
+      images_json:
+        description: "JSON map of image_key -> immutable @sha256 Artifact Registry image URI"
+        required: true
+        type: string
+      targets_json:
+        description: "Ordered JSON array of Cloud Run rollout targets ({kind: job|service, name, image_key, execute?, primary?, smoke_checks?})"
+        required: true
+        type: string
+      smoke_retries:
+        description: "Number of retry attempts per smoke check"
+        required: false
+        default: 5
+        type: number
+      smoke_retry_delay_seconds:
+        description: "Delay in seconds between smoke check retries"
+        required: false
+        default: 3
+        type: number
+      skip_unchanged_targets:
+        description: "Skip update/execute when a target's live deployed Cloud Run image already matches target.image_ref (exact @sha256)"
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      primary_url:
+        description: "HTTPS URL of the primary deployed Cloud Run service"
+        value: ${{ jobs.deploy.outputs.primary_url }}
+      service_urls_json:
+        description: "JSON map of deployed Cloud Run service name -> HTTPS status.url"
+        value: ${{ jobs.deploy.outputs.service_urls_json }}
+      deployed_summary_json:
+        description: "JSON array of per-target rollout outcomes ({kind, name, action, image_ref, smoke_checks_passed})"
+        value: ${{ jobs.deploy.outputs.deployed_summary_json }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: "Deploy Stage (${{ inputs.environment_name }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: ${{ inputs.environment_name }}
+      url: ${{ steps.rollout.outputs.primary_url }}
+    outputs:
+      primary_url: ${{ steps.rollout.outputs.primary_url }}
+      service_urls_json: ${{ steps.rollout.outputs.service_urls_json }}
+      deployed_summary_json: ${{ steps.rollout.outputs.deployed_summary_json }}
+    steps:
+      - name: Authenticate to Google Cloud via Keyless WIF
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.service_account }}
+
+      - name: Execute Ordered Migrations, Cloud Run Rollouts & Smoke Gate
+        id: rollout
+        env:
+          ENVIRONMENT_NAME: ${{ inputs.environment_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          GCP_PROJECT_ID: ${{ inputs.gcp_project_id }}
+          GCP_REGION: ${{ inputs.gcp_region }}
+          IMAGES_JSON: ${{ inputs.images_json }}
+          TARGETS_JSON: ${{ inputs.targets_json }}
+          SMOKE_RETRIES: ${{ inputs.smoke_retries }}
+          SMOKE_RETRY_DELAY: ${{ inputs.smoke_retry_delay_seconds }}
+          SKIP_UNCHANGED: ${{ inputs.skip_unchanged_targets }}
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import threading
+          import time
+          import urllib.error
+          import urllib.request
+
+          NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
+          ENV_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+          SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+          DIGEST_REF_RE = re.compile(r"^[a-z0-9-]+-docker\.pkg\.dev/[a-z0-9-]+/[a-z0-9_-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}$")
+          HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+          PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,30}$")
+          REGION_RE = re.compile(r"^[a-z]+-[a-z]+[0-9]+$")
+
+          environment_name = os.environ.get("ENVIRONMENT_NAME", "").strip()
+          if environment_name and not ENV_NAME_RE.fullmatch(environment_name):
+              raise SystemExit(f"Invalid environment_name: {environment_name!r}")
+          commit_sha = os.environ.get("COMMIT_SHA", "").strip()
+          if commit_sha and not SHA_RE.fullmatch(commit_sha):
+              raise SystemExit(f"Invalid commit_sha: {commit_sha!r}")
+
+          project_id = os.environ["GCP_PROJECT_ID"].strip()
+          region = os.environ["GCP_REGION"].strip()
+          if not PROJECT_RE.fullmatch(project_id):
+              raise SystemExit(f"Invalid gcp_project_id: {project_id!r}")
+          if not REGION_RE.fullmatch(region):
+              raise SystemExit(f"Invalid gcp_region: {region!r}")
+
+          images = json.loads(os.environ["IMAGES_JSON"])
+          targets = json.loads(os.environ["TARGETS_JSON"])
+          if not isinstance(images, dict) or not images:
+              raise SystemExit("images_json must be a non-empty JSON object.")
+          for key, ref in images.items():
+              if not isinstance(key, str) or not isinstance(ref, str) or not DIGEST_REF_RE.fullmatch(ref.strip()):
+                  raise SystemExit(f"images_json[{key!r}] must be an immutable @sha256 Artifact Registry URI, got {ref!r}")
+              images[key] = ref.strip()
+
+          if not isinstance(targets, list) or not targets:
+              raise SystemExit("targets_json must be a non-empty JSON array.")
+
+          validated = []
+          for idx, item in enumerate(targets):
+              if not isinstance(item, dict):
+                  raise SystemExit(f"targets_json[{idx}] must be an object.")
+              kind = str(item.get("kind", "")).strip().lower()
+              name = str(item.get("name", "")).strip()
+              image_key = str(item.get("image_key", "")).strip()
+              execute = bool(item.get("execute", False))
+              primary = bool(item.get("primary", False))
+              smoke_checks = item.get("smoke_checks", [])
+              if kind not in ("job", "service"):
+                  raise SystemExit(f"targets_json[{idx}].kind must be 'job' or 'service', got {kind!r}")
+              if not NAME_RE.fullmatch(name):
+                  raise SystemExit(f"targets_json[{idx}].name invalid: {name!r}")
+              if image_key not in images:
+                  raise SystemExit(f"targets_json[{idx}].image_key {image_key!r} not found in images_json")
+              if kind == "service" and execute:
+                  raise SystemExit(f"targets_json[{idx}]: execute=true is only valid for kind='job'")
+              if not isinstance(smoke_checks, list):
+                  raise SystemExit(f"targets_json[{idx}].smoke_checks must be a list")
+              for c_idx, check in enumerate(smoke_checks):
+                  if not isinstance(check, dict):
+                      raise SystemExit(f"targets_json[{idx}].smoke_checks[{c_idx}] must be an object")
+                  path = str(check.get("path", "")).strip()
+                  if not path.startswith("/"):
+                      raise SystemExit(f"smoke_checks[{c_idx}].path must start with '/', got {path!r}")
+                  headers = check.get("headers", {})
+                  if not isinstance(headers, dict):
+                      raise SystemExit(f"smoke_checks[{c_idx}].headers must be an object")
+                  for hk, hv in headers.items():
+                      if not HEADER_NAME_RE.fullmatch(str(hk)) or "\r" in str(hv) or "\n" in str(hv):
+                          raise SystemExit(f"Invalid smoke check header: {hk!r}")
+              validated.append(
+                  {
+                      "kind": kind,
+                      "name": name,
+                      "image_ref": images[image_key],
+                      "execute": execute,
+                      "primary": primary,
+                      "smoke_checks": smoke_checks,
+                  }
+              )
+
+          _PRINT_LOCK = threading.Lock()
+          skip_unchanged = os.environ.get("SKIP_UNCHANGED", "false").strip().lower() == "true"
+
+          def run_gcloud(args: list[str], *, capture: bool = False) -> str:
+              cmd = ["gcloud", *args, f"--project={project_id}", f"--region={region}", "--quiet"]
+              with _PRINT_LOCK:
+                  print(f"+ {' '.join(cmd)}", flush=True)
+              try:
+                  proc = subprocess.run(cmd, check=True, text=True, capture_output=capture)
+              except subprocess.CalledProcessError as exc:
+                  if capture:
+                      with _PRINT_LOCK:
+                          if exc.stdout and exc.stdout.strip():
+                              print(exc.stdout.rstrip(), file=sys.stderr, flush=True)
+                          if exc.stderr and exc.stderr.strip():
+                              print(exc.stderr.rstrip(), file=sys.stderr, flush=True)
+                  raise
+              if capture and proc.stderr and proc.stderr.strip():
+                  with _PRINT_LOCK:
+                      print(proc.stderr.rstrip(), file=sys.stderr, flush=True)
+              return proc.stdout.strip() if capture else ""
+
+          def _extract_containers(payload: dict[str, object], *, kind: str) -> list[dict[str, object]]:
+              if kind == "service":
+                  # Cloud Run v1 (Knative) -> spec.template.spec.containers; v2 -> template.containers
+                  c = (((payload.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers")
+                  if not c:
+                      c = (payload.get("template") or {}).get("containers")
+              elif kind == "execution":
+                  # Cloud Run Job Execution v1 -> spec.template.spec.containers; v2 -> template.containers
+                  c = (((payload.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers")
+                  if not c:
+                      c = (payload.get("template") or {}).get("containers")
+              else:
+                  # Cloud Run Job v1 -> spec.template.spec.template.spec.containers; v2 -> template.template.containers
+                  c = (
+                      (
+                          (((payload.get("spec") or {}).get("template") or {}).get("spec") or {}).get("template") or {}
+                      ).get("spec")
+                      or {}
+                  ).get("containers")
+                  if not c:
+                      c = ((payload.get("template") or {}).get("template") or {}).get("containers")
+              return [item for item in (c or []) if isinstance(item, dict)]
+
+          def _is_service_ready(payload: dict[str, object]) -> bool:
+              status = payload.get("status")
+              if isinstance(status, dict):
+                  conditions = status.get("conditions") or []
+                  ready_cond = next(
+                      (c for c in conditions if isinstance(c, dict) and c.get("type") == "Ready"),
+                      None,
+                  )
+                  latest_ready = str(status.get("latestReadyRevisionName") or "").strip()
+                  latest_created = str(status.get("latestCreatedRevisionName") or "").strip()
+                  return (
+                      ready_cond is not None
+                      and ready_cond.get("status") == "True"
+                      and bool(latest_ready)
+                      and latest_ready == latest_created
+                  )
+              # Cloud Run v2 Service schema fallback
+              term = payload.get("terminalCondition")
+              latest_ready = str(payload.get("latestReadyRevision") or "").strip()
+              latest_created = str(payload.get("latestCreatedRevision") or "").strip()
+              return (
+                  isinstance(term, dict)
+                  and term.get("state") == "CONDITION_SUCCEEDED"
+                  and bool(latest_ready)
+                  and latest_ready == latest_created
+              )
+
+          def _describe_execution_image(exec_short_name: str) -> str:
+              if not NAME_RE.fullmatch(exec_short_name):
+                  return ""
+              cmd = [
+                  "gcloud",
+                  "run",
+                  "jobs",
+                  "executions",
+                  "describe",
+                  exec_short_name,
+                  f"--project={project_id}",
+                  f"--region={region}",
+                  "--format=json",
+                  "--quiet",
+              ]
+              proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+              if proc.returncode != 0:
+                  return ""
+              try:
+                  exec_payload = json.loads(proc.stdout or "{}")
+                  containers = _extract_containers(exec_payload, kind="execution")
+                  return str((containers[0] if containers else {}).get("image", "")).strip()
+              except (json.JSONDecodeError, IndexError, TypeError, AttributeError):
+                  return ""
+
+          def inspect_live_target(kind: str, name: str, *, require_succeeded_execution: bool = False) -> tuple[str, str]:
+              """Returns (live_image_ref, service_url) or ('', '') fail-closed on any lookup/readiness gap."""
+              sub = "services" if kind == "service" else "jobs"
+              cmd = [
+                  "gcloud",
+                  "run",
+                  sub,
+                  "describe",
+                  name,
+                  f"--project={project_id}",
+                  f"--region={region}",
+                  "--format=json",
+                  "--quiet",
+              ]
+              proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+              if proc.returncode != 0:
+                  with _PRINT_LOCK:
+                      print(f"Note: live describe failed for {kind} {name}; proceeding with rollout.", flush=True)
+                  return ("", "")
+              try:
+                  payload = json.loads(proc.stdout or "{}")
+                  if not isinstance(payload, dict):
+                      return ("", "")
+                  containers = _extract_containers(payload, kind=kind)
+                  image = str((containers[0] if containers else {}).get("image", "")).strip()
+                  if not image:
+                      return ("", "")
+                  if kind == "service":
+                      if not _is_service_ready(payload):
+                          with _PRINT_LOCK:
+                              print(f"Note: service {name} is not Ready on its latest revision; proceeding with rollout.", flush=True)
+                          return ("", "")
+                      url = str(((payload.get("status") or {}).get("url") or payload.get("uri") or "")).strip().rstrip("/")
+                      return (image, url)
+                  if require_succeeded_execution:
+                      latest_exec = ((payload.get("status") or {}).get("latestCreatedExecution") or payload.get("latestCreatedExecution") or {})
+                      if not isinstance(latest_exec, dict):
+                          return ("", "")
+                      comp_status = str(latest_exec.get("completionStatus") or "").strip()
+                      exec_name = str(latest_exec.get("name") or "").rsplit("/", 1)[-1].strip()
+                      if comp_status != "EXECUTION_SUCCEEDED" or not exec_name:
+                          with _PRINT_LOCK:
+                              print(f"Note: job {name} latest execution is not EXECUTION_SUCCEEDED ({comp_status!r}); proceeding with execute.", flush=True)
+                          return ("", "")
+                      exec_image = _describe_execution_image(exec_name)
+                      if exec_image != image:
+                          with _PRINT_LOCK:
+                              print(f"Note: job {name} latest succeeded execution ({exec_name}) ran {exec_image!r} != {image!r}; proceeding with execute.", flush=True)
+                          return ("", "")
+                  return (image, "")
+              except (json.JSONDecodeError, IndexError, TypeError, AttributeError):
+                  return ("", "")
+
+          # Phase 1: Update & execute all pre-rollout jobs (e.g. migrations + NOBYPASSRLS lockdown)
+          target_actions: dict[tuple[str, str], str] = {}
+          smoke_counts: dict[str, int] = {}
+          pre_jobs = [t for t in validated if t["kind"] == "job" and t["execute"]]
+          for target in pre_jobs:
+              t_key = (str(target["kind"]), str(target["name"]))
+              if skip_unchanged:
+                  live_img, _ = inspect_live_target("job", str(target["name"]), require_succeeded_execution=True)
+                  if live_img == target["image_ref"]:
+                      with _PRINT_LOCK:
+                          print(f"=== [Phase 1: Skip Unchanged Job] {target['name']} (already succeeded at {live_img}) ===", flush=True)
+                      target_actions[t_key] = "skipped_unchanged"
+                      continue
+              with _PRINT_LOCK:
+                  print(f"=== [Phase 1: Execute Job] {target['name']} ===", flush=True)
+              run_gcloud(["run", "jobs", "update", target["name"], f"--image={target['image_ref']}"])
+              run_gcloud(["run", "jobs", "execute", target["name"], "--wait"])
+              target_actions[t_key] = "executed"
+
+          # Phase 2: Update non-executing jobs concurrently, then roll out Cloud Run services
+          # sequentially so parallel `startup_cpu_boost` revisions do not burst past regional CPU quota.
+          rollout_targets = [t for t in validated if not (t["kind"] == "job" and t["execute"])]
+          post_jobs = [t for t in rollout_targets if t["kind"] == "job"]
+          service_targets = [t for t in rollout_targets if t["kind"] == "service"]
+
+          def _deploy_target(target: dict[str, object]) -> tuple[str, str, str, str | None]:
+              t_kind = str(target["kind"])
+              t_name = str(target["name"])
+              t_image = str(target["image_ref"])
+              if t_kind == "service":
+                  if skip_unchanged:
+                      live_img, live_url = inspect_live_target("service", t_name)
+                      if live_img == t_image and live_url.startswith(("http://", "https://")):
+                          with _PRINT_LOCK:
+                              print(f"=== [Phase 2: Skip Unchanged Service] {t_name} (already at {live_img}) ===", flush=True)
+                          return (t_kind, t_name, "skipped_unchanged", live_url)
+                  with _PRINT_LOCK:
+                      print(f"=== [Phase 2: Deploy Service] {t_name} ===", flush=True)
+                  update_out = run_gcloud(
+                      [
+                          "run",
+                          "services",
+                          "update",
+                          t_name,
+                          f"--image={t_image}",
+                          "--format=value(status.url)",
+                      ],
+                      capture=True,
+                  )
+                  url_line = next(
+                      (
+                          ln.strip()
+                          for ln in reversed(update_out.splitlines())
+                          if ln.strip()
+                      ),
+                      "",
+                  )
+                  if url_line.startswith(("http://", "https://")) and not any(
+                      ch.isspace() for ch in url_line
+                  ):
+                      url = url_line.rstrip("/")
+                  else:
+                      url = run_gcloud(
+                          ["run", "services", "describe", t_name, "--format=value(status.url)"],
+                          capture=True,
+                      ).rstrip("/")
+                  return (t_kind, t_name, "deployed", url)
+              if skip_unchanged:
+                  live_img, _ = inspect_live_target("job", t_name)
+                  if live_img == t_image:
+                      with _PRINT_LOCK:
+                          print(f"=== [Phase 2: Skip Unchanged Job] {t_name} (already at {live_img}) ===", flush=True)
+                      return (t_kind, t_name, "skipped_unchanged", None)
+              with _PRINT_LOCK:
+                  print(f"=== [Phase 2: Update Job] {t_name} ===", flush=True)
+              run_gcloud(["run", "jobs", "update", t_name, f"--image={t_image}"])
+              return (t_kind, t_name, "updated", None)
+
+          service_urls: dict[str, str] = {}
+          if len(post_jobs) <= 1:
+              post_job_results = [_deploy_target(target) for target in post_jobs]
+          else:
+              with concurrent.futures.ThreadPoolExecutor(
+                  max_workers=min(4, len(post_jobs))
+              ) as pool:
+                  post_job_results = list(pool.map(_deploy_target, post_jobs))
+          for t_kind, t_name, t_action, _ in post_job_results:
+              target_actions[(t_kind, t_name)] = t_action
+
+          for target in service_targets:
+              t_kind, t_name, t_action, maybe_url = _deploy_target(target)
+              target_actions[(t_kind, t_name)] = t_action
+              if maybe_url is not None:
+                  service_urls[t_name] = maybe_url
+
+          primary_url = ""
+          for target in rollout_targets:
+              if target["kind"] != "service":
+                  continue
+              candidate_url = service_urls[str(target["name"])]
+              if target["primary"] or not primary_url:
+                  primary_url = candidate_url
+                  if target["primary"]:
+                      break
+
+          # Phase 3: Run HTTP smoke checks against deployed services
+          retries = max(1, int(float(os.environ.get("SMOKE_RETRIES", "5"))))
+          delay = max(1, int(float(os.environ.get("SMOKE_RETRY_DELAY", "3"))))
+          for target in rollout_targets:
+              if target["kind"] != "service" or not target["smoke_checks"]:
+                  continue
+              base_url = service_urls[target["name"]]
+              for check in target["smoke_checks"]:
+                  path = str(check["path"]).strip()
+                  raw_statuses = check.get("expected_statuses")
+                  if isinstance(raw_statuses, list) and raw_statuses:
+                      expected_statuses = {int(s) for s in raw_statuses}
+                  else:
+                      expected_statuses = {int(check.get("expected_status", 200))}
+                  expected_substr = str(check.get("expect_substring", "") or "")
+                  headers = {str(k): str(v) for k, v in (check.get("headers") or {}).items()}
+                  full_url = f"{base_url}{path}"
+                  last_err = ""
+                  passed = False
+                  for attempt in range(1, retries + 1):
+                      req = urllib.request.Request(full_url, headers=headers, method="GET")
+                      try:
+                          with urllib.request.urlopen(req, timeout=15) as resp:
+                              status_code = resp.getcode()
+                              body = resp.read().decode("utf-8", errors="replace")
+                          if status_code not in expected_statuses:
+                              last_err = f"HTTP {status_code} not in expected {sorted(expected_statuses)}"
+                          elif expected_substr and expected_substr not in body:
+                              last_err = f"Expected substring {expected_substr!r} missing in response"
+                          else:
+                              print(f"PASS smoke check {full_url} (headers={list(headers.keys())}) -> HTTP {status_code}", flush=True)
+                              passed = True
+                              break
+                      except urllib.error.HTTPError as exc:
+                          body = exc.read().decode("utf-8", errors="replace")
+                          if exc.code in expected_statuses and (not expected_substr or expected_substr in body):
+                              print(f"PASS smoke check {full_url} -> HTTP {exc.code}", flush=True)
+                              passed = True
+                              break
+                          last_err = f"HTTP {exc.code}: {body[:200]}"
+                      except Exception as exc:
+                          last_err = str(exc)
+                      print(f"Attempt {attempt}/{retries} failed for {full_url}: {last_err}", flush=True)
+                      if attempt < retries:
+                          time.sleep(delay)
+                  if not passed:
+                      raise SystemExit(f"Smoke check failed for {full_url}: {last_err}")
+              smoke_counts[str(target["name"])] = len(target["smoke_checks"])
+
+          deployed_summary = []
+          for target in validated:
+              t_kind = str(target["kind"])
+              t_name = str(target["name"])
+              deployed_summary.append(
+                  {
+                      "kind": t_kind,
+                      "name": t_name,
+                      "action": target_actions[(t_kind, t_name)],
+                      "image_ref": str(target["image_ref"]),
+                      "smoke_checks_passed": smoke_counts.get(t_name, 0) if t_kind == "service" else 0,
+                  }
+              )
+
+          def _short_image_ref(ref: str) -> str:
+              repo_part, digest_part = ref.split("@sha256:", 1)
+              short_repo = "/".join(repo_part.split("/")[-2:])
+              return f"{short_repo}@sha256:{digest_part[:12]}…"
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if summary_path:
+              env_label = environment_name or "stage"
+              lines = [f"### Cloud Run Stage Deploy (`{env_label}`)", ""]
+              if commit_sha:
+                  lines.append(f"- **Commit:** `{commit_sha[:7].lower()}`")
+              if primary_url:
+                  lines.append(f"- **Primary URL:** {primary_url}")
+              lines.append(f"- **Skip unchanged targets:** `{str(skip_unchanged).lower()}`")
+              lines.extend(
+                  [
+                      "",
+                      "| Target | Kind | Action | Image Digest | Smoke Checks |",
+                      "| :--- | :--- | :--- | :--- | :--- |",
+                  ]
+              )
+              for row in deployed_summary:
+                  smoke_cell = (
+                      f"`{row['smoke_checks_passed']} passed`"
+                      if row["kind"] == "service" and int(row["smoke_checks_passed"]) > 0
+                      else "—"
+                  )
+                  lines.append(
+                      f"| `{row['name']}` | `{row['kind']}` | `{row['action']}` "
+                      f"| `{_short_image_ref(str(row['image_ref']))}` | {smoke_cell} |"
+                  )
+              lines.append("")
+              with open(summary_path, "a", encoding="utf-8") as sfh:
+                  sfh.write("\n".join(lines) + "\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"primary_url={primary_url}\n")
+              fh.write(f"service_urls_json={json.dumps(service_urls, separators=(',', ':'))}\n")
+              fh.write(f"deployed_summary_json={json.dumps(deployed_summary, separators=(',', ':'))}\n")
+          PY

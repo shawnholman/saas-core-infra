@@ -1,0 +1,207 @@
+name: Reusable Keyless Image Build & Push
+
+on:
+  workflow_call:
+    inputs:
+      image_name:
+        description: "Container image name inside gar_repository (e.g. my-app, my-api, my-worker)"
+        required: true
+        type: string
+      gar_repository:
+        description: "Full Artifact Registry Docker repository path (e.g. us-east1-docker.pkg.dev/my-gcp-project/my-app-repo)"
+        required: true
+        type: string
+      gcp_region:
+        description: "GCP Artifact Registry region"
+        required: false
+        default: "us-east1"
+        type: string
+      workload_identity_provider:
+        description: "Full GCP Workload Identity Provider resource name"
+        required: true
+        type: string
+      service_account:
+        description: "GCP deployer service account email authorized via WIF"
+        required: true
+        type: string
+      context:
+        description: "Docker build context directory"
+        required: false
+        default: "."
+        type: string
+      dockerfile:
+        description: "Path to Dockerfile"
+        required: false
+        default: "Dockerfile"
+        type: string
+      platforms:
+        description: "Target container platform(s)"
+        required: false
+        default: "linux/amd64"
+        type: string
+      cache_scope:
+        description: "Optional GitHub Actions Buildx cache scope (defaults to image_name)"
+        required: false
+        default: ""
+        type: string
+      extra_tags:
+        description: "Optional comma-separated extra tags to publish alongside sha-<commit>"
+        required: false
+        default: ""
+        type: string
+      build_args:
+        description: "Optional newline-separated KEY=VALUE Docker build arguments"
+        required: false
+        default: ""
+        type: string
+      pass_gcp_token_secret:
+        description: "Pass short-lived WIF OAuth token as BuildKit secret id=gcp_token for keyless SDK installs"
+        required: false
+        default: true
+        type: boolean
+    outputs:
+      digest:
+        description: "Immutable container digest (sha256:...)"
+        value: ${{ jobs.build.outputs.digest }}
+      image_ref:
+        description: "Full immutable Artifact Registry image URI (<gar_repository>/<image_name>@sha256:...)"
+        value: ${{ jobs.build.outputs.image_ref }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    name: "Build & Push ${{ inputs.image_name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate Inputs & Compute Tags
+        id: prepare
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          GAR_REPOSITORY: ${{ inputs.gar_repository }}
+          GCP_REGION: ${{ inputs.gcp_region }}
+          CACHE_SCOPE: ${{ inputs.cache_scope }}
+          EXTRA_TAGS: ${{ inputs.extra_tags }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import uuid
+
+          image_name = os.environ["IMAGE_NAME"].strip()
+          gar_repo = os.environ["GAR_REPOSITORY"].strip().rstrip("/")
+          region = os.environ["GCP_REGION"].strip()
+          commit_sha = os.environ["COMMIT_SHA"].strip()
+
+          if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", image_name):
+              raise SystemExit(f"Invalid image_name: {image_name!r}")
+          if not re.fullmatch(r"[a-z0-9][a-z0-9-]*-docker\.pkg\.dev/[a-z0-9-]+/[a-z0-9_-]+", gar_repo):
+              raise SystemExit(f"Invalid gar_repository: {gar_repo!r}")
+          registry_host = gar_repo.split("/", 1)[0]
+          if not re.fullmatch(r"[a-z0-9][a-z0-9-]*-docker\.pkg\.dev", registry_host):
+              raise SystemExit(f"Invalid Artifact Registry host: {registry_host!r}")
+          if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region):
+              raise SystemExit(f"Invalid gcp_region: {region!r}")
+          if not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit_sha):
+              raise SystemExit(f"Invalid commit_sha: {commit_sha!r}")
+
+          tags = [f"{gar_repo}/{image_name}:sha-{commit_sha}"]
+          for raw_tag in os.environ.get("EXTRA_TAGS", "").split(","):
+              tag = raw_tag.strip()
+              if not tag:
+                  continue
+              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", tag):
+                  raise SystemExit(f"Invalid extra tag: {tag!r}")
+              tags.append(f"{gar_repo}/{image_name}:{tag}")
+
+          build_args = [f"RELEASE_SHA={commit_sha}"]
+          for raw_line in os.environ.get("BUILD_ARGS", "").split("\n"):
+              if "\r" in raw_line or "\x00" in raw_line:
+                  raise SystemExit(f"Invalid build_arg (control/CR characters forbidden): {raw_line!r}")
+              line = raw_line.strip()
+              if not line:
+                  continue
+              if "=" not in line:
+                  raise SystemExit(f"Invalid build_arg (expected KEY=VALUE): {line!r}")
+              key, value = line.split("=", 1)
+              if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                  raise SystemExit(f"Invalid build_arg key: {key!r}")
+              if "\n" in value or "\r" in value:
+                  raise SystemExit(f"Invalid build_arg value for {key!r}: newline not permitted")
+              build_args.append(f"{key}={value}")
+
+          scope = os.environ.get("CACHE_SCOPE", "").strip() or image_name
+          if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", scope):
+              raise SystemExit(f"Invalid cache_scope: {scope!r}")
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          delim = f"EOF_{uuid.uuid4().hex}"
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"tags<<{delim}\n" + "\n".join(tags) + f"\n{delim}\n")
+              fh.write(f"build_args<<{delim}\n" + "\n".join(build_args) + f"\n{delim}\n")
+              fh.write(f"cache_scope={scope}\n")
+              fh.write(f"image_base={gar_repo}/{image_name}\n")
+              fh.write(f"registry_host={registry_host}\n")
+          PY
+
+      - name: Authenticate to Google Cloud via Keyless WIF
+        id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.service_account }}
+          token_format: "access_token"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Log in to GCP Artifact Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ steps.prepare.outputs.registry_host }}
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Build & Push Immutable Image
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platforms }}
+          provenance: false
+          push: true
+          tags: ${{ steps.prepare.outputs.tags }}
+          build-args: ${{ steps.prepare.outputs.build_args }}
+          secrets: ${{ inputs.pass_gcp_token_secret && format('gcp_token={0}', steps.auth.outputs.access_token) || '' }}
+          cache-from: type=gha,scope=${{ steps.prepare.outputs.cache_scope }}
+          cache-to: type=gha,mode=max,scope=${{ steps.prepare.outputs.cache_scope }}
+
+      - name: Emit Immutable Image Reference
+        id: meta
+        env:
+          IMAGE_BASE: ${{ steps.prepare.outputs.image_base }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected container digest from buildx: '${IMAGE_DIGEST}'"
+            exit 1
+          fi
+          echo "image_ref=${IMAGE_BASE}@${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"

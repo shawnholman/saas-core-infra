@@ -1,0 +1,46 @@
+# Copy to terraform.tfvars (gitignored) and fill in your GCP project and SaaS Core URLs.
+project_id        = "my-gcp-project-id"
+region            = "us-east1"
+app_name          = "my-saas-app"
+site_id           = "my_saas_app"
+github_owner      = "my-github-org"
+github_repository = "my-github-org/my-saas-app"
+deploy_branch     = "main"
+
+control_plane_url_by_env = {
+  staging = "https://saas-staging.example.com"
+  prod    = "https://saas.example.com"
+}
+
+# Optional: uncomment if using the SaaS Core AI Gateway
+# ai_gateway_url_by_env = {
+#   staging = "https://saas-ai-staging.example.com"
+#   prod    = "https://saas-ai.example.com"
+# }
+
+# --- Cost Tier Preset A: $0/mo Serverless (Default — Cloud Run + external Neon/Supabase Postgres) ---
+enable_cloud_sql = false
+
+# --- Cost Tier Preset B: ~$10/mo Starter Cloud SQL ---
+# enable_cloud_sql        = true
+# db_tier                 = "db-f1-micro"
+# db_max_connections      = 50
+# app_db_connection_limit = 20
+# db_disk_size_gb         = 10
+# enable_db_pitr          = false
+
+# --- Cost Tier Preset C: ~$55/mo Production Cloud SQL ---
+# enable_cloud_sql           = true
+# db_tier                    = "db-custom-1-3840"
+# db_max_connections         = 200
+# app_db_connection_limit    = 40
+# db_disk_size_gb            = 20
+# enable_db_pitr             = true
+# enable_deletion_protection = true
+
+# Phase 2 Custom Domains (keep {} on first apply until root domain is verified via `gcloud domains verify`):
+domains_by_env = {}
+# domains_by_env = {
+#   staging = "staging.myapp.com"
+#   prod    = "app.myapp.com"
+# }
